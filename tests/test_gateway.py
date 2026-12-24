@@ -621,3 +621,146 @@ def test_two_phase_capability_negotiation_discover_and_authorize(mock_gateway_se
         assert decoded_det["restricted_params"] == {"customer_id": "882"}
 
 
+def test_per_tool_channels_isolate_private_management_tools(mock_gateway_setup):
+    """Per-tool channels on MCP servers prevent public agents from discovering or authorizing private tools."""
+    from bfa_gateway.app import GATEWAY_PRIVATE_KEY
+    from bfa_gateway.paseto import sign_paseto_v4_public
+    import time
+
+    config = BFAConfig()
+    app = create_gateway_app(config)
+
+    mixed_tools_payload = [
+        {
+            "name": "public_hotel_info_tool",
+            "description": "Retrieve public hotel info for guests",
+            "inputSchema": {"properties": {"business_id": {"type": "string"}}},
+            "annotations": {"tags": ["hotel", "public"], "examples": ["hotel address"]},
+        },
+        {
+            "name": "private_guest_agent_toggle",
+            "description": "Enable or disable the guest customer service agent",
+            "inputSchema": {"properties": {"business_id": {"type": "string"}, "enabled": {"type": "boolean"}}},
+            "annotations": {
+                "tags": ["management", "guest_agent"],
+                "examples": ["turn off guest agent"],
+                "channels": ["#gerencia", "#employee"],
+            },
+        },
+    ]
+
+    mock_tools_response = MagicMock()
+    mock_tools_response.status_code = 200
+    mock_tools_response.json.return_value = mixed_tools_payload
+
+    with TestClient(app) as client, patch("httpx.AsyncClient.get", new=AsyncMock(return_value=mock_tools_response)):
+        reg_res = client.post(
+            "/register/mcp",
+            params={
+                "url": "http://localhost:3002",
+                "channels": "#public,#employee",
+                "node_id": "unithos-mcp-config-test",
+            },
+        )
+        assert reg_res.status_code == 200
+        assert set(reg_res.json()["registered_tools"]) == {"public_hotel_info_tool", "private_guest_agent_toggle"}
+
+        skills = client.get("/skills").json()
+        assert skills["public_hotel_info_tool"]["channels"] == ["#public", "#employee"]
+        assert skills["private_guest_agent_toggle"]["channels"] == ["#gerencia", "#employee"]
+
+        public_token = sign_paseto_v4_public(
+            {"sub": "agente-atencion-huesped", "channels": ["#public", "#atencion"], "exp": int(time.time()) + 3600},
+            GATEWAY_PRIVATE_KEY,
+        )
+        manager_token = sign_paseto_v4_public(
+            {"sub": "agente-empleado", "channels": ["#gerencia", "#reservas"], "exp": int(time.time()) + 3600},
+            GATEWAY_PRIVATE_KEY,
+        )
+
+        # Public agent CAN discover public tool
+        pub_ok = client.post(
+            "/discover",
+            headers={"Authorization": f"Bearer {public_token}"},
+            json={"intent": "hotel address", "target_node": "public_hotel_info_tool", "filter_type": "tool"},
+        )
+        assert pub_ok.status_code == 200
+        assert pub_ok.json()["match"]["tool"] == "public_hotel_info_tool"
+
+        # Public agent MUST NOT discover or authorize private management tool (even with direct target_node)
+        pub_disc = client.post(
+            "/discover",
+            headers={"Authorization": f"Bearer {public_token}"},
+            json={"intent": "turn off guest agent", "target_node": "private_guest_agent_toggle", "filter_type": "tool"},
+        )
+        if pub_disc.status_code == 200:
+            assert pub_disc.json()["match"]["tool"] != "private_guest_agent_toggle"
+        else:
+            assert pub_disc.status_code == 404
+
+        pub_auth = client.post(
+            "/authorize",
+            headers={"Authorization": f"Bearer {public_token}"},
+            json={
+                "intent": "turn off guest agent",
+                "tool": "private_guest_agent_toggle",
+                "target_node": "private_guest_agent_toggle",
+                "filter_type": "tool",
+                "args": {"business_id": "hotel-1", "enabled": False},
+            },
+        )
+        if pub_auth.status_code == 200:
+            assert pub_auth.json()["tool"] != "private_guest_agent_toggle"
+        else:
+            assert pub_auth.status_code == 404
+
+        # Management agent CAN discover AND authorize private management tool
+        mgr_disc = client.post(
+            "/discover",
+            headers={"Authorization": f"Bearer {manager_token}"},
+            json={"intent": "turn off guest agent", "target_node": "private_guest_agent_toggle", "filter_type": "tool"},
+        )
+        assert mgr_disc.status_code == 200
+        assert mgr_disc.json()["match"]["tool"] == "private_guest_agent_toggle"
+
+        mgr_auth = client.post(
+            "/authorize",
+            headers={"Authorization": f"Bearer {manager_token}"},
+            json={
+                "intent": "turn off guest agent",
+                "tool": "private_guest_agent_toggle",
+                "target_node": "private_guest_agent_toggle",
+                "filter_type": "tool",
+                "args": {"business_id": "hotel-1", "enabled": False},
+            },
+        )
+        assert mgr_auth.status_code == 200
+        assert mgr_auth.json()["tool"] == "private_guest_agent_toggle"
+        assert mgr_auth.json()["restricted_params"] == {"business_id": "hotel-1", "enabled": False}
+
+
+def test_generic_register_respects_per_capability_channels(mock_gateway_setup):
+    config = BFAConfig()
+    app = create_gateway_app(config)
+
+    with TestClient(app) as client:
+        reg_res = client.post(
+            "/register",
+            json={
+                "node_id": "mixed-generic-node",
+                "type": "tool_server",
+                "url": "http://127.0.0.1:8199",
+                "channels": ["#public"],
+                "capabilities": [
+                    {"name": "cap_public", "description": "Public cap"},
+                    {"name": "cap_private", "description": "Private cap", "channels": "#gerencia, #employee"},
+                ],
+            },
+        )
+        assert reg_res.status_code == 200
+        skills = client.get("/skills").json()
+        assert skills["cap_public"]["channels"] == ["#public"]
+        assert skills["cap_private"]["channels"] == ["#gerencia", "#employee"]
+
+
+

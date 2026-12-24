@@ -339,6 +339,19 @@ async def discover_agents(endpoints: List[str], node_id: Optional[str] = None) -
     return registry
 
 
+def _normalize_channels(raw_channels: Any) -> Optional[List[str]]:
+    """Normalizes optional per-tool/per-capability channels into a non-empty list of strings."""
+    if not raw_channels:
+        return None
+    if isinstance(raw_channels, str):
+        items = [ch.strip() for ch in raw_channels.split(",") if ch.strip()]
+    elif isinstance(raw_channels, (list, tuple, set)):
+        items = [str(ch).strip() for ch in raw_channels if str(ch).strip()]
+    else:
+        return None
+    return items or None
+
+
 async def discover_tools(endpoints: List[str], node_id: Optional[str] = None) -> Dict[str, Any]:
     """
     Query MCP endpoints to extract metadata schemas.
@@ -372,8 +385,9 @@ async def discover_tools(endpoints: List[str], node_id: Optional[str] = None) ->
                         annotations = tool.get("annotations", {})
                         tags = annotations.get("tags", [])
                         examples = annotations.get("examples", [])
+                        tool_channels = _normalize_channels(tool.get("channels") or annotations.get("channels"))
                         
-                        registry[tool_name] = {
+                        entry = {
                             "type": "tool",
                             "server_url": working_url,
                             "name": tool_name,
@@ -383,6 +397,9 @@ async def discover_tools(endpoints: List[str], node_id: Optional[str] = None) ->
                             "tags": tags,
                             "examples": examples,
                         }
+                        if tool_channels:
+                            entry["channels"] = tool_channels
+                        registry[tool_name] = entry
                 except Exception as e:
                     print(f"BFA Discovery: Error parsing MCP tools from {url}: {e}")
     return registry
@@ -2313,6 +2330,7 @@ def create_gateway_app(config: BFAConfig = None) -> FastAPI:
             examples = cap.get("examples") or cap.get("usage_example", [])
             if isinstance(examples, str):
                 examples = [examples]
+            cap_channels = _normalize_channels(cap.get("channels"))
             new_items[cap_name] = {
                 "type": "tool" if is_tool else "agent",
                 "name": cap_name,
@@ -2322,7 +2340,7 @@ def create_gateway_app(config: BFAConfig = None) -> FastAPI:
                 "input_schema": cap.get("input_schema", {}),
                 "url": url,
                 "server_url": url,
-                "channels": channel_list,
+                "channels": cap_channels or channel_list,
                 "node_id": node_id
             }
 
@@ -2419,7 +2437,7 @@ def create_gateway_app(config: BFAConfig = None) -> FastAPI:
                 item_is_public = not norm_item_channels or "public" in norm_item_channels
                 has_channel_overlap = bool(norm_caller_channels.intersection(norm_item_channels))
                 if item_is_public or has_channel_overlap:
-                    matched_skill = direct_match.get("node_id") or direct_target
+                    matched_skill = (direct_match.get("name") or direct_target) if direct_match.get("type") == "tool" else (direct_match.get("node_id") or direct_target)
                     cand = {
                         "skill": matched_skill,
                         "distance": 0.0,
@@ -2883,7 +2901,7 @@ def create_gateway_app(config: BFAConfig = None) -> FastAPI:
                 del ROUTER.registry[existing_id]
 
         for tool_name, new_item in new_tools.items():
-            new_tools[tool_name]["channels"] = channel_list
+            new_tools[tool_name]["channels"] = new_item.get("channels") or channel_list
             new_tools[tool_name]["node_id"] = target_id
             if payload and "precomputed_embeddings" in payload:
                 pre_embs = payload["precomputed_embeddings"]
@@ -2981,13 +2999,22 @@ def create_gateway_app(config: BFAConfig = None) -> FastAPI:
         # Fast-Path directed target_node (§4.3 IRC-A)
         target_direct = target_node or (payload.get("target_node") if payload else None)
         best = None
-        if target_direct and target_direct in REGISTERED_NODES:
-            node_data = REGISTERED_NODES[target_direct]
-            best = {
-                "skill": target_direct,
-                "data": node_data
-            }
-        else:
+        if target_direct:
+            if ROUTER and target_direct in ROUTER.registry:
+                best = {
+                    "skill": target_direct,
+                    "data": ROUTER.registry[target_direct]
+                }
+            elif target_direct in REGISTERED_NODES:
+                node_data = dict(REGISTERED_NODES[target_direct])
+                if not node_data.get("url") and ROUTER and target_direct in ROUTER.registry:
+                    node_data["url"] = ROUTER.registry[target_direct].get("url")
+                best = {
+                    "skill": target_direct,
+                    "data": node_data
+                }
+        
+        if not best:
             req_threshold = payload.get("threshold") if (payload and payload.get("threshold") is not None) else CONFIG.semantic_threshold
             result = ROUTER.resolve(
                 query, 
@@ -3001,8 +3028,12 @@ def create_gateway_app(config: BFAConfig = None) -> FastAPI:
         if not best:
             raise HTTPException(status_code=404, detail=f"No matching agent found above threshold {req_threshold}.")
             
-        agent_url = best["data"]["url"]
         target_node_id = best.get("skill") or best.get("data", {}).get("node_id") or "agent"
+        agent_url = best.get("data", {}).get("url")
+        if not agent_url and ROUTER and target_node_id in ROUTER.registry:
+            agent_url = ROUTER.registry[target_node_id].get("url")
+        if not agent_url:
+            raise HTTPException(status_code=502, detail=f"Target agent {target_node_id} has no registered URL")
         
         # Retrieve prompt_hash if registered for target node
         target_prompt_hash = REGISTERED_NODES.get(target_node_id, {}).get("prompt_hash")
